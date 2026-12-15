@@ -1,7 +1,7 @@
 /**
  * 显示全局 Toast 提示
  * @param {string} message - 提示消息
- * @param {string} type - 提示类型 ('success', 'error', 'info')
+ * @param {string} type - 提示类型 ('success', 'error', 'warning', 'info')
  */
 export const showToast = (message, type = 'success') => {
   // 创建 toast 元素
@@ -48,14 +48,17 @@ const getToastIcon = (type) => {
   const icons = {
     success: 'fas fa-check-circle',
     error: 'fas fa-exclamation-circle',
+    warning: 'fas fa-exclamation-triangle',
     info: 'fas fa-info-circle'
   }
   return icons[type] || icons.success
 }
 
-// 添加全局样式
-const style = document.createElement('style')
-style.textContent = `
+// 添加全局样式（幂等）
+if (!document.getElementById('memos-toast-styles')) {
+  const style = document.createElement('style')
+  style.id = 'memos-toast-styles'
+  style.textContent = `
 .toast {
   position: fixed;
   top: 20px;
@@ -83,9 +86,15 @@ style.textContent = `
   color: white;
 }
 
+.toast.warning {
+  background: #FEF3C7;
+  color: #92400E;
+}
+
 .toast.info {
   background: #3B82F6;
   color: white;
 }
 `
-document.head.appendChild(style) 
+  document.head.appendChild(style)
+}

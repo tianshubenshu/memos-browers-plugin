@@ -11,7 +11,7 @@ export const v24Api = {
    * @returns {Promise<Object>}
    */
   async createMemo(host, token, content, visibility = 'PUBLIC', relationList = []) {
-    return await fetch(`${host}/api/v1/memos`, {
+    const response = await fetch(`${host}/api/v1/memos`, {
       method: 'POST',
       headers: {
         'Content-Type': 'application/json',
@@ -21,12 +21,16 @@ export const v24Api = {
         content,
         visibility,
         createdTs: Date.now(),
-        relationList: relationList, 
+        relationList: relationList,
       })
     })
 
+    if (!response.ok) {
+      const error = await response.json().catch(() => ({}))
+      throw new Error(error.message || `创建失败 (${response.status})`)
+    }
 
- 
+    return response
   },
 
   /**
@@ -681,7 +685,12 @@ export const v24Api = {
     // 构建过滤条件
     let filter = '';
     if (content) {
-      filter = `content.contains("${content}")`;
+      const trimmedContent = content.trim()
+      if (trimmedContent) {
+        // 转义双引号防止 CEL 注入
+        const escapedContent = trimmedContent.replace(/\\/g, '\\\\').replace(/"/g, '\\"')
+        filter = `content.contains("${escapedContent}")`
+      }
     }  
     
     // 使用 pageToken 替代 offset

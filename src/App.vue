@@ -1,14 +1,23 @@
 <template>
-  <div class="memos-extension" :class="{ 'dark': settings.theme === 'dark' }" :style="containerStyle">
+  <div class="memos-extension" :class="{ 'dark': resolvedTheme === 'dark' }" :style="containerStyle">
     <header>
       <h1>{{ t('app.title') }}</h1>
       <div class="header-actions">
         <button 
+          v-if="isConfigured"
           class="view-switch-btn" 
           @click="currentView === 'editor' ? switchToList() : switchToEditor()"
           :title="currentView === 'editor' ? t('app.switchToList') : t('app.switchToEditor')"
         >
           <i :class="currentView === 'editor' ? 'fas fa-list' : 'fas fa-edit'"></i>
+        </button>
+        <button
+          v-if="isConfigured && settings.lockEnabled"
+          class="lock-toggle-btn"
+          @click="handleLockButtonClick"
+          :title="isLocked ? t('lock.unlockAction') : t('lock.lockAction')"
+        >
+          <i :class="isLocked ? 'fas fa-lock' : 'fas fa-lock-open'"></i>
         </button>
         <div class="settings-icon" @click="openSettings">
           <i class="fas fa-cog"></i>
@@ -172,6 +181,7 @@
   <template v-else>
          <div class="list-view">
            <MemosList
+             v-if="!isLocked"
              :settings="settings"
              @switchToEditor="switchToEditor"
              @editMemo="handleEditMemo"
@@ -179,29 +189,72 @@
          </div>
        </template>
     </template>
+
+    <div v-if="showLockActionModal" class="lock-modal-mask">
+      <div class="lock-modal">
+        <h3>{{ lockAction === 'lock' ? t('lock.lockConfirmTitle') : t('lock.unlockTitle') }}</h3>
+        <input
+          v-model="lockActionForm.password"
+          type="password"
+          :placeholder="t('lock.passwordPlaceholder')"
+        >
+        <input
+          v-if="lockAction === 'lock'"
+          v-model="lockActionForm.confirmPassword"
+          type="password"
+          :placeholder="t('lock.confirmPasswordPlaceholder')"
+        >
+        <div class="lock-modal-actions">
+          <button class="lock-secondary-btn" @click="closeLockActionModal">{{ t('cancel') }}</button>
+          <button class="lock-primary-btn" @click="submitLockAction">
+            {{ lockAction === 'lock' ? t('lock.lockAction') : t('lock.unlockAction') }}
+          </button>
+        </div>
+      </div>
+    </div>
+
+    <div v-if="isLocked" class="lock-screen-overlay">
+      <div class="lock-screen-card">
+        <h3>{{ t('lock.pageLocked') }}</h3>
+        <input
+          v-model="unlockForm.password"
+          type="password"
+          :placeholder="t('lock.passwordPlaceholder')"
+          @keydown.enter.prevent="unlockFromOverlay"
+        >
+        <button class="submit-btn" @click="unlockFromOverlay">{{ t('lock.unlockAction') }}</button>
+        <p class="lock-shortcut-hint">{{ t('lock.shortcutHint') }}</p>
+      </div>
+    </div>
   </div>
 </template>
 
 <script setup lang="ts">
 import { ref, computed, onMounted, nextTick, watch, onUnmounted } from 'vue'
 import { useStorage } from '@vueuse/core'
-import { createApiService } from './api'
+import { createApiService, usesMemosEnvelope, usesStagedAttachmentUpload, usesLegacyResourceIdList } from './api'
 import Setting from "./views/setting.vue"
 import { showToast } from './utils/toast'
 import TagSelector from './components/TagSelector.vue'
 import CustomSelect from './components/CustomSelect.vue'
 import MemosList from './views/MemosList.vue'
+import { verifyPassword } from './utils/lock.js'
+import { extensionApi } from './utils/extensionApi'
+import { appStorageGet, appStorageRemove } from './utils/appStorage'
+import { isExtensionTarget, isWebTarget } from './utils/runtimeTarget'
 import { t } from './i18n'
 
 // 定义 emit
 const emit = defineEmits(['refresh', 'switchToList'])
 
 // 开发模式标志
-const isDev = ref(process.env.NODE_ENV === 'development')
+const isDev = ref(import.meta.env.DEV)
 
 // 状态管理
+type PopupPage = 'editor' | 'list' | 'settings'
+
 const showSettings = ref(false)
-const content = ref('')
+const content = useStorage('memos-editor-draft', '')
 const visibility = ref('PUBLIC')
 const lastError = ref(null)
 const editorRef = ref(null)
@@ -209,12 +262,24 @@ const editingMemo = ref(null)
 const currentVisibility = ref('PUBLIC')
 const isSubmitting = ref(false)
 const formatPreservedNotification = ref(false)
+const showLockActionModal = ref(false)
+const lockAction = ref<'lock' | 'unlock'>('lock')
+const lockActionForm = ref({
+  password: '',
+  confirmPassword: ''
+})
+const unlockForm = ref({
+  password: ''
+})
+const systemPrefersDark = ref(false)
+let themeMediaQuery: MediaQueryList | null = null
+let handleThemeChange: ((event: MediaQueryListEvent) => void) | null = null
 
 // 使用 useStorage 管理设置
 const settings = useStorage('memos-settings', {
   host: '',
   token: '',
-  apiVersion: 'v25',
+  apiVersion: 'v18',
   addSource: true,
   useQuote: true,
   skipDefaultTags: false,
@@ -232,10 +297,151 @@ const settings = useStorage('memos-settings', {
   settingHeight: 600,
   showWordCount: true,
   enablePreview: true,
-  theme: 'light',
-  defaultView: 'editor',
-  preserveFormatting: true // 新增：右键添加时是否保留样式格式
+  theme: 'system',
+  defaultView: 'rememberLast',
+  preserveFormatting: true, // 新增：右键添加时是否保留样式格式
+  lockEnabled: false,
+  lockPasswordHash: ''
 })
+const persistedLastPage = useStorage<PopupPage>('memos-last-page', 'editor')
+const persistedLockState = useStorage('memos-lock-state', false)
+const isLocked = ref(Boolean(persistedLockState.value))
+const pageTitle = computed(() => {
+  return isWebTarget ? 'Memos Quick Note Web' : 'Memos Quick Note'
+})
+
+const hasValue = (value) => typeof value === 'string' && value.trim() !== ''
+const isConfigured = computed(() => hasValue(settings.value.host) && hasValue(settings.value.token))
+const resolvedTheme = computed<'light' | 'dark'>(() => {
+  if (settings.value.theme === 'dark') {
+    return 'dark'
+  }
+
+  if (settings.value.theme === 'system') {
+    return systemPrefersDark.value ? 'dark' : 'light'
+  }
+
+  return 'light'
+})
+
+const ensureConfiguredOrOpenSettings = () => {
+  if (isConfigured.value) {
+    return true
+  }
+  showSettings.value = true
+  return false
+}
+
+const ensureUnlocked = () => {
+  if (!isLocked.value) {
+    return true
+  }
+  showToast(t('lock.unlockFirst'), 'warning')
+  return false
+}
+
+const resetLockActionForm = () => {
+  lockActionForm.value.password = ''
+  lockActionForm.value.confirmPassword = ''
+}
+
+const resetUnlockForm = () => {
+  unlockForm.value.password = ''
+}
+
+const validatePasswordPair = (password: string, confirmPassword: string) => {
+  if (!password || !confirmPassword) {
+    showToast(t('lock.passwordRequired'), 'error')
+    return ''
+  }
+  if (password !== confirmPassword) {
+    showToast(t('lock.passwordMismatch'), 'error')
+    return ''
+  }
+  return password
+}
+
+const validateSinglePassword = (password: string) => {
+  if (!password) {
+    showToast(t('lock.passwordRequiredSingle'), 'error')
+    return ''
+  }
+  return password
+}
+
+const openLockActionModal = (action: 'lock' | 'unlock') => {
+  if (!settings.value.lockEnabled) {
+    return
+  }
+  if (!settings.value.lockPasswordHash) {
+    showToast(t('lock.needSetPassword'), 'error')
+    return
+  }
+  lockAction.value = action
+  resetLockActionForm()
+  showLockActionModal.value = true
+}
+
+const closeLockActionModal = () => {
+  showLockActionModal.value = false
+  resetLockActionForm()
+}
+
+const submitLockAction = async () => {
+  const password = lockAction.value === 'lock'
+    ? validatePasswordPair(lockActionForm.value.password, lockActionForm.value.confirmPassword)
+    : validateSinglePassword(lockActionForm.value.password)
+  if (!password) {
+    return
+  }
+
+  try {
+    const verified = await verifyPassword(password, settings.value.lockPasswordHash || '')
+    if (!verified) {
+      showToast(t('lock.passwordWrong'), 'error')
+      return
+    }
+
+    if (lockAction.value === 'lock') {
+      isLocked.value = true
+      resetUnlockForm()
+      showToast(t('lock.lockSuccess'))
+    } else {
+      isLocked.value = false
+      resetUnlockForm()
+      showToast(t('lock.unlockSuccess'))
+    }
+    closeLockActionModal()
+  } catch (error) {
+    const errorMessage = error instanceof Error ? error.message : t('error')
+    showToast(errorMessage, 'error')
+  }
+}
+
+const unlockFromOverlay = async () => {
+  const password = validateSinglePassword(unlockForm.value.password)
+  if (!password) {
+    return
+  }
+
+  try {
+    const verified = await verifyPassword(password, settings.value.lockPasswordHash || '')
+    if (!verified) {
+      showToast(t('lock.passwordWrong'), 'error')
+      return
+    }
+    isLocked.value = false
+    resetUnlockForm()
+    showToast(t('lock.unlockSuccess'))
+  } catch (error) {
+    const errorMessage = error instanceof Error ? error.message : t('error')
+    showToast(errorMessage, 'error')
+  }
+}
+
+const handleLockButtonClick = () => {
+  openLockActionModal(isLocked.value ? 'unlock' : 'lock')
+}
 
 // 文件上传相关状态
 const uploadedFiles = ref([])
@@ -284,15 +490,54 @@ const previewContent = computed(() => {
   return content.value
 })
 
+const getRememberedPage = (): PopupPage => {
+  return persistedLastPage.value === 'list' || persistedLastPage.value === 'settings'
+    ? persistedLastPage.value
+    : 'editor'
+}
+
+const resolvePreferredPage = (): PopupPage => {
+  if (!isConfigured.value) {
+    return 'settings'
+  }
+
+  if (settings.value.defaultView === 'rememberLast') {
+    return getRememberedPage()
+  }
+
+  return settings.value.defaultView === 'list' ? 'list' : 'editor'
+}
+
 // 视图状态
-const currentView = ref(settings.value.defaultView || 'editor')
+const preferredPage = resolvePreferredPage()
+showSettings.value = preferredPage === 'settings'
+const currentView = ref<'editor' | 'list'>(preferredPage === 'list' ? 'list' : 'editor')
 
 // 计算属性来处理容器样式
 const containerStyle = computed(() => {
-  const baseStyle = {
-    width: settings.value.width + 'px'
+  const baseStyle: Record<string, string> = isWebTarget
+    ? {
+        width: '100%',
+        maxWidth: settings.value.width + 'px'
+      }
+    : {
+        width: settings.value.width + 'px'
+      }
+
+  // Web 版本作为普通页面展示，保持卡片宽度但不强制锁死弹窗高度。
+  if (isWebTarget) {
+    if (currentView.value === 'list') {
+      baseStyle.minHeight = settings.value.listMaxHeight + 'px'
+    } else if (showSettings.value) {
+      baseStyle.minHeight = settings.value.settingHeight + 'px'
+    } else {
+      baseStyle.minHeight = settings.value.height + 'px'
+      baseStyle.height = 'auto'
+    }
+
+    return baseStyle
   }
-  
+
   // 根据不同视图设置不同的高度
   if (currentView.value === 'list') {
     baseStyle.height = Math.min(settings.value.listMaxHeight, MAX_POPUP_HEIGHT) + 'px'
@@ -303,7 +548,7 @@ const containerStyle = computed(() => {
     baseStyle.minHeight = Math.min(settings.value.height, MAX_POPUP_HEIGHT) + 'px'
     baseStyle.height = 'auto'
   }
-  
+
   return baseStyle
 })
 
@@ -318,8 +563,24 @@ const tagSuggestionsPosition = ref({
   width: 0
 })
 
+const handleOutsideDropdownClick = (e) => {
+  const container = document.querySelector('.custom-tags-selector')
+  if (container && !container.contains(e.target)) {
+    showTagDropdown.value = false
+  }
+}
+
+const focusEditor = () => {
+  nextTick(() => {
+    requestAnimationFrame(() => {
+      editorRef.value?.focus()
+    })
+  })
+}
+
 // 方法
 const openSettings = () => {
+  if (!ensureUnlocked()) return
   showSettings.value = true
 }
 
@@ -338,7 +599,7 @@ const handleSettingsSaved = async () => {
   await fetchRemoteTags()
 
   // 更新视图
-  if (settings.value.defaultView) {
+  if (isConfigured.value && (settings.value.defaultView === 'editor' || settings.value.defaultView === 'list')) {
     currentView.value = settings.value.defaultView
   }
 
@@ -348,12 +609,12 @@ const handleSettingsSaved = async () => {
   })
 
   // 关闭设置面板
-  showSettings.value = false
+  showSettings.value = !isConfigured.value
 }
 
 // 获取远程标签列表
 const fetchRemoteTags = async () => {
-  if (!settings.value.host || !settings.value.token) return
+  if (!isConfigured.value) return
 
   try {
     const api = createApiService(settings.value.apiVersion)
@@ -361,21 +622,24 @@ const fetchRemoteTags = async () => {
     
     // 处理不同版本的API返回格式
     let remoteTags = []
-    if (settings.value.apiVersion === 'v18') {
+    if (Array.isArray(data) && data.length > 0 && typeof data[0] === 'string') {
+      // v24/v25/v26/v30 返回字符串数组
       remoteTags = data
-      // 更新标签计数
       tagCounts.value = data.reduce((acc, tag) => {
         acc[tag] = 1
         return acc
       }, {})
-    } else {
-      // v24 版本的标签数据格式不同
-      remoteTags = data.map(tag => tag.name)
-      // 更新标签计数
+    } else if (Array.isArray(data) && data.length > 0 && typeof data[0] === 'object') {
+      // 兼容对象数组格式
+      remoteTags = data.map(tag => tag.name || tag)
       tagCounts.value = data.reduce((acc, tag) => {
-        acc[tag.name] = tag.count
+        const tagName = tag.name || tag
+        acc[tagName] = tag.count || 1
         return acc
       }, {})
+    } else {
+      remoteTags = data || []
+      tagCounts.value = {}
     }
 
     // 获取设置中的自定义标签
@@ -395,46 +659,71 @@ const fetchRemoteTags = async () => {
 
 // 生命周期钩子
 onMounted(() => {
+  document.title = pageTitle.value
+  settings.value.apiVersion ||= 'v18'
+  settings.value.theme ||= 'system'
+
+  if (window.matchMedia) {
+    themeMediaQuery = window.matchMedia('(prefers-color-scheme: dark)')
+    systemPrefersDark.value = themeMediaQuery.matches
+    handleThemeChange = (event) => {
+      systemPrefersDark.value = event.matches
+    }
+
+    if (themeMediaQuery.addEventListener) {
+      themeMediaQuery.addEventListener('change', handleThemeChange)
+    } else {
+      themeMediaQuery.addListener(handleThemeChange)
+    }
+  }
+
   // 设置默认可见性
   visibility.value = settings.value.defaultVisibility
 
-  // 检查是否有存储的选中文本
-  chrome.storage.local.get(['selectedText', 'sourceUrl', 'sourceTitle', 'hasFormatting'], (result) => {
-    if (result.selectedText) {
-      content.value = formatContent(result.selectedText, result.sourceUrl, result.sourceTitle)
-      chrome.storage.local.remove(['selectedText', 'sourceUrl', 'sourceTitle', 'hasFormatting'])
-      // 切换到编辑器视图
-      currentView.value = 'editor'
-      
-      // 如果内容包含格式，添加用户提示
-      if (result.hasFormatting) {
-        console.log('Memos: 已保留原文的格式样式')
-        // 可以在这里添加一个临时的视觉提示
-        showFormatPreservedNotification()
-      } else {
-        console.log('Memos: 使用纯文本模式')
-      }
-    }
-  })
+  if (isExtensionTarget) {
+    // 检查是否有存储的选中文本
+    appStorageGet(['selectedText', 'sourceUrl', 'sourceTitle', 'hasFormatting']).then((result) => {
+      if (result.selectedText) {
+        content.value = formatContent(result.selectedText, result.sourceUrl, result.sourceTitle)
+        appStorageRemove(['selectedText', 'sourceUrl', 'sourceTitle', 'hasFormatting'])
+        // 切换到编辑器视图
+        showSettings.value = false
+        currentView.value = 'editor'
+        focusEditor()
 
-  // 监听存储变化
-  chrome.storage.onChanged.addListener((changes) => {
-    if (changes.selectedText && changes.selectedText.newValue) {
-      content.value = formatContent(
-        changes.selectedText.newValue,
-        changes.sourceUrl?.newValue,
-        changes.sourceTitle?.newValue
-      )
-      // 切换到编辑器视图
-      currentView.value = 'editor'
-      
-      // 如果内容包含格式，添加提示
-      if (changes.hasFormatting?.newValue) {
-        console.log('Memos: 已保留原文的格式样式')
-        showFormatPreservedNotification()
+        // 如果内容包含格式，添加用户提示
+        if (result.hasFormatting) {
+          console.log('Memos: 已保留原文的格式样式')
+          showFormatPreservedNotification()
+        } else {
+          console.log('Memos: 使用纯文本模式')
+        }
       }
-    }
-  })
+    }).catch((error) => {
+      console.error('读取选中文本失败:', error)
+    })
+
+    // 监听存储变化
+    extensionApi?.storage?.onChanged?.addListener((changes) => {
+      if (changes.selectedText && changes.selectedText.newValue) {
+        content.value = formatContent(
+          changes.selectedText.newValue,
+          changes.sourceUrl?.newValue,
+          changes.sourceTitle?.newValue
+        )
+        // 切换到编辑器视图
+        showSettings.value = false
+        currentView.value = 'editor'
+        focusEditor()
+
+        // 如果内容包含格式，添加提示
+        if (changes.hasFormatting?.newValue) {
+          console.log('Memos: 已保留原文的格式样式')
+          showFormatPreservedNotification()
+        }
+      }
+    })
+  }
 
   // 添加快捷键支持
   if (settings.value.enableShortcuts) {
@@ -445,12 +734,7 @@ onMounted(() => {
   fetchRemoteTags()
 
   // 点击外部关闭下拉框
-  document.addEventListener('click', (e) => {
-    const container = document.querySelector('.custom-tags-selector')
-    if (container && !container.contains(e.target)) {
-      showTagDropdown.value = false
-    }
-  })
+  document.addEventListener('click', handleOutsideDropdownClick)
 
   // 添加一个 ResizeObserver 来监听编辑器容器的大小变化
   const resizeObserver = new ResizeObserver(() => {
@@ -470,10 +754,26 @@ onMounted(() => {
 
 // 监听设置变化
 watch(() => settings.value, (newSettings) => {
-  if (newSettings.host && newSettings.token) {
+  if (hasValue(newSettings.host) && hasValue(newSettings.token)) {
     fetchRemoteTags()
   }
 }, { deep: true })
+
+watch(isConfigured, (configured) => {
+  if (!configured) {
+    showSettings.value = true
+  }
+}, { immediate: true })
+
+watch(() => showSettings.value, (newValue) => {
+  if (!isConfigured.value && !newValue) {
+    showSettings.value = true
+  }
+})
+
+watch([showSettings, currentView], ([settingsVisible, view]) => {
+  persistedLastPage.value = settingsVisible ? 'settings' : view
+}, { immediate: true })
 
 // 监听设置变化
 watch(() => settings.value.enableShortcuts, (newVal) => {
@@ -484,10 +784,35 @@ watch(() => settings.value.enableShortcuts, (newVal) => {
   }
 })
 
+watch(
+  () => [settings.value.lockEnabled, settings.value.lockPasswordHash],
+  ([lockEnabled, lockPasswordHash]) => {
+    if (!lockEnabled || !lockPasswordHash) {
+      isLocked.value = false
+      persistedLockState.value = false
+      showLockActionModal.value = false
+      resetLockActionForm()
+      resetUnlockForm()
+    }
+  },
+  { immediate: true }
+)
+
+watch(isLocked, (locked) => {
+  persistedLockState.value = locked
+}, { immediate: true })
+
 // 组件卸载时清理
 onUnmounted(() => {
+  if (themeMediaQuery && handleThemeChange) {
+    if (themeMediaQuery.removeEventListener) {
+      themeMediaQuery.removeEventListener('change', handleThemeChange)
+    } else {
+      themeMediaQuery.removeListener(handleThemeChange)
+    }
+  }
   document.removeEventListener('keydown', handleKeydown, { capture: true })
-  document.removeEventListener('click', () => {})
+  document.removeEventListener('click', handleOutsideDropdownClick)
 })
 
 // 插入代码块
@@ -513,8 +838,8 @@ const handleFileUpload = async (event) => {
   const files = event.target.files
   if (!files.length) return
 
-  // v26 版本：只暂存文件，暂不上传到服务器
-  if (settings.value.apiVersion === 'v26') {
+  // v26/v30 版本：只暂存文件，暂不上传到服务器
+  if (usesStagedAttachmentUpload(settings.value.apiVersion)) {
     for (let i = 0; i < files.length; i++) {
       const file = files[i]
       // 生成临时 ID 和本地预览 URL
@@ -533,7 +858,7 @@ const handleFileUpload = async (event) => {
     return
   }
 
-  // 非 v26 版本：原有上传逻辑
+  // 非 v26/v30 版本：原有上传逻辑
   try {
     isUploading.value = true
     const api = createApiService(settings.value.apiVersion)
@@ -672,6 +997,7 @@ const removeFile = async (fileId) => {
 
 // 合并提交和保存方法
 const submitMemo = async () => {
+  if (!ensureUnlocked()) return
   if (!content.value.trim()) {
     showToast(t('editor.emptyContent'))
     return
@@ -719,7 +1045,7 @@ const submitMemo = async () => {
       let memoIdentifier
       if (currentSettings.apiVersion === 'v18') {
         memoIdentifier = editingMemo.value.id
-      } else if (currentSettings.apiVersion === 'v24' || currentSettings.apiVersion === 'v25' || currentSettings.apiVersion === 'v26') {
+      } else if (usesMemosEnvelope(currentSettings.apiVersion)) {
         memoIdentifier = editingMemo.value.name
       } else {
         memoIdentifier = editingMemo.value.name || editingMemo.value.id
@@ -738,7 +1064,7 @@ const submitMemo = async () => {
       }
       
       // v25 和 v26 版本不使用resourceIdList，而是通过专门的附件接口设置
-      if (currentSettings.apiVersion !== 'v25' && currentSettings.apiVersion !== 'v26') {
+      if (usesLegacyResourceIdList(currentSettings.apiVersion)) {
         updateData.resourceIdList = uploadedFiles.value.map(file => file.id)
       }
       
@@ -761,8 +1087,8 @@ const submitMemo = async () => {
       
       showToast(t('app.editSuccess'))
       
-      // v25 和 v26 版本需要单独设置附件（不影响主要的成功提示）
-      if ((currentSettings.apiVersion === 'v25' || currentSettings.apiVersion === 'v26') && uploadedFiles.value.length > 0) {
+      // v25 版本需要单独设置附件（不影响主要的成功提示）
+      if (currentSettings.apiVersion === 'v25' && uploadedFiles.value.length > 0) {
         try {
           const attachmentNames = uploadedFiles.value.map(file => file.id).filter(id => id != null)
           if (attachmentNames.length > 0) {
@@ -777,6 +1103,26 @@ const submitMemo = async () => {
         } catch (error) {
           console.warn('关联附件失败:', error)
           // 附件关联失败不影响主要的成功提示
+        }
+      }
+
+      // v26 版本：编辑后把本次新增的临时附件直接绑定到该 memo
+      if (usesStagedAttachmentUpload(currentSettings.apiVersion) && uploadedFiles.value.length > 0) {
+        for (const fileItem of uploadedFiles.value) {
+          if (!fileItem.file) continue
+          try {
+            const attachment = await api.createAttachment(
+              currentSettings.host,
+              currentSettings.token,
+              fileItem.file,
+              memoIdentifier
+            )
+            fileItem.id = attachment.id
+            fileItem.url = attachment.url
+            fileItem.temp = false
+          } catch (error) {
+            console.warn('v26 编辑模式附件上传失败:', fileItem.name, error)
+          }
         }
       }
     } else {
@@ -847,7 +1193,7 @@ const submitMemo = async () => {
         showToast(t('app.saveSuccess'))
       } 
       // ========== 修改点3：新增 v26 分支 ==========
-      else if (currentSettings.apiVersion === 'v26') {
+      else if (usesStagedAttachmentUpload(currentSettings.apiVersion)) {
         // 1. 先创建便签（不带附件）
         const actualTags = selectedCustomTags.value.filter(tag => tag && tag.trim() !== '')
         response = await api.createMemo(
@@ -1051,6 +1397,21 @@ const filteredTags = computed(() => {
 
 // 处理键盘事件
 const handleKeydown = (e) => {
+  if (
+    settings.value.enableShortcuts &&
+    (e.ctrlKey || e.metaKey) &&
+    e.key.toLowerCase() === 'l'
+  ) {
+    e.preventDefault()
+    e.stopPropagation()
+    handleLockButtonClick()
+    return
+  }
+
+  if (isLocked.value) {
+    return
+  }
+
   // 1. 如果正在提交，立刻拦截（防止一发三连的核心锁）
   if (isSubmitting.value) {
     e.preventDefault()
@@ -1221,50 +1582,18 @@ watch([
   () => currentView.value,
   () => showSettings.value,
   () => content.value
-], ([newWidth, newHeight, newListMaxHeight, newSettingHeight, newView, isShowingSettings]) => {
-  // 限制尺寸在扩展的最大限制内
-  const width = Math.min(newWidth, MAX_POPUP_WIDTH)
-  let height
-
-  if (isShowingSettings) {
-    height = Math.min(newSettingHeight, MAX_POPUP_HEIGHT)
-  } else if (newView === 'list') {
-    height = Math.min(newListMaxHeight, MAX_POPUP_HEIGHT)
-  } else {
-    // 编辑器视图 - 让它自适应内容高度，但不小于设置中的高度
-    const editorContainer = document.querySelector('.editor-container')
-    const contentEditor = document.querySelector('.content-editor')
-    const toolbar = document.querySelector('.toolbar')
-    const uploadPreview = document.querySelector('.upload-preview')
-    
-    if (editorContainer && contentEditor && toolbar) {
-      // 计算实际所需的总高度
-      const toolbarHeight = toolbar.offsetHeight
-      const uploadPreviewHeight = uploadPreview ? uploadPreview.offsetHeight : 0
-      const contentHeight = contentEditor.scrollHeight
-      const totalHeight = contentHeight + toolbarHeight + uploadPreviewHeight + 32 // 32 为 padding
-      
-      // 使用设置中的高度作为最小值
-      const minHeight = Math.min(newHeight, MAX_POPUP_HEIGHT)
-      // 取两者中的较大值，但不超过最大限制
-      height = Math.min(Math.max(totalHeight, minHeight), MAX_POPUP_HEIGHT)
-    } else {
-      height = Math.min(newHeight, MAX_POPUP_HEIGHT)
-    }
-  }
-  
-  // 设置 HTML 元素的高度
-  document.documentElement.style.width = `${width}px`
-  document.documentElement.style.height = `${height}px`
-  
-  // 同时设置 body 元素的高度
-  document.body.style.width = `${width}px`
-  document.body.style.height = `${height}px`
+], () => {
+  nextTick(() => {
+    requestAnimationFrame(() => {
+      applyPopupDimensions()
+    })
+  })
 }, { immediate: true })
 
 // 监听视图变化
 watch(() => currentView.value, (newView) => {
   if (newView === 'editor') {
+    focusEditor()
     nextTick(() => {
       updateEditorHeight()
     })
@@ -1273,8 +1602,27 @@ watch(() => currentView.value, (newView) => {
 
 // 监听设置变化
 watch(() => settings.value.defaultView, (newVal) => {
-  if (newVal) {
+  if (!isConfigured.value) {
+    showSettings.value = true
+    return
+  }
+
+  if (showSettings.value) {
+    return
+  }
+
+  if (newVal === 'editor' || newVal === 'list') {
     currentView.value = newVal
+    return
+  }
+
+  if (newVal === 'rememberLast') {
+    const preferredPage = resolvePreferredPage()
+    if (preferredPage === 'settings') {
+      showSettings.value = true
+      return
+    }
+    currentView.value = preferredPage
   }
 })
 
@@ -1383,22 +1731,24 @@ const formatContent = (text, url, title) => {
 
 // 切换视图
 const switchView = () => {
+  if (!ensureUnlocked()) return
+  if (!ensureConfiguredOrOpenSettings()) return
   if(showSettings.value) showSettings.value = false;
   currentView.value = currentView.value === 'editor' ? 'list' : 'editor'
 }
 
 // 切换到编辑器
 const switchToEditor = () => {
+  if (!ensureUnlocked()) return
+  if (!ensureConfiguredOrOpenSettings()) return
   if(showSettings.value) showSettings.value = false;
   currentView.value = 'editor'
-  // 等待视图切换完成后再计算高度
-  nextTick(() => {
-    updateEditorHeight()
-  })
 }
 
 // 切换到列表视图
 const switchToList = () => {
+  if (!ensureUnlocked()) return
+  if (!ensureConfiguredOrOpenSettings()) return
   // 如果是从编辑器切换到列表
   if (currentView.value === 'editor') {
     // 清空编辑器内容
@@ -1419,26 +1769,62 @@ const switchToList = () => {
 
 // 处理编辑备忘录
 const handleEditMemo = (memo) => {
+  if (!ensureUnlocked()) return
+  if (!ensureConfiguredOrOpenSettings()) return
   editingMemo.value = memo
   content.value = memo.content
   currentVisibility.value = memo.visibility
+  visibility.value = memo.visibility
+  showSettings.value = false
   currentView.value = 'editor'
+}
+
+const applyPopupDimensions = () => {
+  if (!isExtensionTarget) {
+    document.documentElement.style.removeProperty('width')
+    document.documentElement.style.removeProperty('height')
+    document.body.style.removeProperty('width')
+    document.body.style.removeProperty('height')
+    return
+  }
+
+  const width = Math.min(settings.value.width, MAX_POPUP_WIDTH)
+  let height
+
+  if (showSettings.value) {
+    height = Math.min(settings.value.settingHeight, MAX_POPUP_HEIGHT)
+  } else if (currentView.value === 'list') {
+    height = Math.min(settings.value.listMaxHeight, MAX_POPUP_HEIGHT)
+  } else {
+    const root = document.querySelector('.memos-extension') as HTMLElement | null
+    const minHeight = Math.min(settings.value.height, MAX_POPUP_HEIGHT)
+    const contentHeight = root?.scrollHeight || minHeight
+
+    height = Math.min(Math.max(contentHeight, minHeight), MAX_POPUP_HEIGHT)
+  }
+
+  document.documentElement.style.width = `${width}px`
+  document.documentElement.style.height = `${height}px`
+  document.body.style.width = `${width}px`
+  document.body.style.height = `${height}px`
 }
 
 // 更新高度的函数
 const updateEditorHeight = () => {
   if (currentView.value === 'editor' && !showSettings.value) {
     nextTick(() => {
-      const editorContainer = document.querySelector('.editor-container')
+      const editorContainer = document.querySelector('.editor-container') as HTMLElement | null
       if (editorContainer) {
-        // 使用设置中的高度作为固定高度
-        const height = Math.min(settings.value.height, MAX_POPUP_HEIGHT)
+        // 使用设置中的高度作为最小高度，避免工具区换行时底部内容被截断
+        const height = isExtensionTarget
+          ? Math.min(settings.value.height, MAX_POPUP_HEIGHT)
+          : settings.value.height
 
         // 更新所有相关元素的高度
         requestAnimationFrame(() => {
-          editorContainer.style.height = `${height}px`
-          document.documentElement.style.height = `${height}px`
-          document.body.style.height = `${height}px`
+          editorContainer.style.minHeight = `${height}px`
+          editorContainer.style.height = 'auto'
+          applyPopupDimensions()
         })
       }
     })
@@ -2422,6 +2808,112 @@ textarea {
   color: #10B981;
 }
 
+.lock-toggle-btn {
+  padding: 6px;
+  background: none;
+  border: none;
+  border-radius: 4px;
+  cursor: pointer;
+  color: #666;
+  transition: all 0.2s;
+}
+
+.lock-toggle-btn:hover {
+  background: #f5f5f5;
+  color: #10B981;
+}
+
+.lock-modal-mask {
+  position: absolute;
+  inset: 0;
+  background: rgba(0, 0, 0, 0.45);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  z-index: 1200;
+  padding: 16px;
+}
+
+.lock-modal {
+  width: 100%;
+  max-width: 360px;
+  background: #fff;
+  border-radius: 8px;
+  padding: 16px;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.lock-modal h3,
+.lock-screen-card h3 {
+  margin: 0;
+  font-size: 16px;
+  color: #333;
+}
+
+.lock-modal-actions {
+  display: flex;
+  justify-content: flex-end;
+  gap: 8px;
+}
+
+.lock-primary-btn,
+.lock-secondary-btn {
+  border: none;
+  border-radius: 4px;
+  padding: 8px 12px;
+  cursor: pointer;
+  font-size: 14px;
+}
+
+.lock-primary-btn {
+  background: #10B981;
+  color: #fff;
+}
+
+.lock-primary-btn:hover {
+  background: #0D9F6E;
+}
+
+.lock-secondary-btn {
+  background: #f3f4f6;
+  color: #333;
+}
+
+.lock-secondary-btn:hover {
+  background: #e5e7eb;
+}
+
+.lock-screen-overlay {
+  position: absolute;
+  inset: 50px 0 0 0;
+  background: #fff;
+  z-index: 1100;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 16px;
+}
+
+.lock-screen-card {
+  width: 100%;
+  max-width: 360px;
+  background: #fff;
+  border-radius: 8px;
+  padding: 16px;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.lock-shortcut-hint {
+  margin: 0;
+  font-size: 12px;
+  color: #666;
+  text-align: center;
+}
+
 .memos-extension.dark .view-switch-btn {
   color: #999;
 }
@@ -2429,6 +2921,39 @@ textarea {
 .memos-extension.dark .view-switch-btn:hover {
   background: #404040;
   color: #fff;
+}
+
+.memos-extension.dark .lock-toggle-btn {
+  color: #999;
+}
+
+.memos-extension.dark .lock-toggle-btn:hover {
+  background: #404040;
+  color: #fff;
+}
+
+.memos-extension.dark .lock-modal,
+.memos-extension.dark .lock-screen-card {
+  background: #2d2d2d;
+  border: 1px solid #404040;
+}
+
+.memos-extension.dark .lock-modal h3,
+.memos-extension.dark .lock-screen-card h3 {
+  color: #fff;
+}
+
+.memos-extension.dark .lock-shortcut-hint {
+  color: #bbb;
+}
+
+.memos-extension.dark .lock-secondary-btn {
+  background: #404040;
+  color: #fff;
+}
+
+.memos-extension.dark .lock-secondary-btn:hover {
+  background: #505050;
 }
 
 /* 确保所有元素都使用 border-box */
@@ -2527,135 +3052,354 @@ textarea {
 .dark .format-notification {
   background: #45a049;
 }
-</style>
-📄 v26.js（保持不变）
-javascript
-export const v26Api = {
-  async testConnection(host, token) {
-    const cleanHost = host.replace(/\/+$/, '');
-    try {
-      const resMe = await fetch(`${cleanHost}/api/v1/users/me`, {
-        headers: { 'Authorization': `Bearer ${token}` }
-      });
-      if (resMe.ok) {
-        const data = await resMe.json();
-        return { ok: true, data: { name: data.displayName || data.username } };
-      }
-      const resMemos = await fetch(`${cleanHost}/api/v1/memos?pageSize=1`, {
-        headers: { 'Authorization': `Bearer ${token}` }
-      });
-      if (resMemos.ok) {
-        return { ok: true, data: { name: '已连接到 Memos' } };
-      }
-    } catch (err) {
-      console.error('Test connection error:', err);
-    }
-    throw new Error('认证失败：请检查 Token 或 API 基础路径');
-  },
 
-  async createMemo(host, token, content, visibility = 'PRIVATE', tags = [], pinned = false) {
-    const cleanHost = host.replace(/\/+$/, '');
-    const response = await fetch(`${cleanHost}/api/v1/memos`, {
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        'Authorization': `Bearer ${token}`
-      },
-      body: JSON.stringify({
-        content: content,
-        visibility: visibility.toUpperCase(),
-        tags: tags,
-        pinned: pinned
-      })
-    });
-    if (!response.ok) {
-      const error = await response.json().catch(() => ({}));
-      throw new Error(error.message || `发送失败 (${response.status})`);
-    }
-    return response;
-  },
-
-  async getMemos(host, token, { pageSize = 20, pageToken = '', filter = '' } = {}) {
-    const cleanHost = host.replace(/\/+$/, '');
-    const url = new URL(`${cleanHost}/api/v1/memos`);
-    url.searchParams.append('pageSize', pageSize);
-    if (pageToken) url.searchParams.append('pageToken', pageToken);
-    if (filter) url.searchParams.append('filter', filter);
-    const response = await fetch(url.toString(), {
-      headers: { 'Authorization': `Bearer ${token}` }
-    });
-    if (!response.ok) throw new Error('列表获取失败');
-    return response;
-  },
-
-  async getTags(host, token) {
-    try {
-      const response = await this.getMemos(host, token, { pageSize: 50 });
-      if (response.ok) {
-        const data = await response.json();
-        const tagSet = new Set();
-        (data.memos || []).forEach(m => {
-          if (m.tags) m.tags.forEach(t => tagSet.add(t));
-        });
-        return Array.from(tagSet);
-      }
-    } catch (e) {
-      console.error('Tags fetch error:', e);
-    }
-    return [];
-  },
-  
-   async createAttachment(host, token, file, memoName = null) {
-  const cleanHost = host.replace(/\/+$/, '');
-  
-  // 1. 将文件转换为 Base64
-  const base64Content = await new Promise((resolve, reject) => {
-    const reader = new FileReader();
-    reader.onload = () => {
-      const base64 = reader.result.split(',')[1];
-      resolve(base64);
-    };
-    reader.onerror = reject;
-    reader.readAsDataURL(file);
-  });
-
-  // 2. 构造请求体
-  const requestBody = {
-    filename: file.name,
-    content: base64Content,
-    type: file.type
-  };
-  if (memoName && memoName.startsWith('memos/')) {
-    requestBody.memo = memoName;
-  }
-
-  // 3. 上传请求
-  const response = await fetch(`${cleanHost}/api/v1/attachments`, {
-    method: 'POST',
-    headers: {
-      'Content-Type': 'application/json',
-      'Authorization': `Bearer ${token}`
-    },
-    body: JSON.stringify(requestBody)
-  });
-
-  if (!response.ok) {
-    const errorData = await response.json().catch(() => ({}));
-    throw new Error(`附件上传失败: ${errorData.message || response.statusText}`);
-  }
-
-  const data = await response.json();
-
-  // 4. 返回完整的附件信息
-  const attachmentId = data.name.split('/').pop();
-  const fileUrl = data.externalLink || `${cleanHost}/file/attachments/${attachmentId}/${data.filename}`;
-  
-  return {
-    id: attachmentId,
-    url: fileUrl,
-    name: file.name,
-    type: file.type,
-    originalData: data
-  };
+/* Figma redesign overrides */
+.memos-extension {
+  background: linear-gradient(180deg, #f4f7fb 0%, #edf2f7 100%);
+  border: 1px solid rgba(148, 163, 184, 0.18);
+  border-radius: 0;
+  color: var(--mqn-text-strong);
+  box-shadow: 0 18px 38px rgba(15, 23, 42, 0.16);
+  overflow: hidden;
 }
-};
+
+header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 14px 16px;
+  border-bottom: 1px solid rgba(148, 163, 184, 0.18);
+  background: rgba(250, 252, 255, 0.92);
+  backdrop-filter: blur(10px);
+}
+
+header h1 {
+  margin: 0;
+  font-size: 16px;
+  font-weight: 600;
+  letter-spacing: 0.01em;
+  color: var(--mqn-text-strong);
+}
+
+.header-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.view-switch-btn,
+.lock-toggle-btn,
+.settings-icon {
+  width: 32px;
+  height: 32px;
+  border: 1px solid var(--mqn-border-soft);
+  border-radius: 50%;
+  background: rgba(255, 255, 255, 0.72);
+  color: var(--mqn-text);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+  transition: transform 0.2s ease, box-shadow 0.2s ease, background 0.2s ease;
+}
+
+.view-switch-btn:hover,
+.lock-toggle-btn:hover,
+.settings-icon:hover {
+  transform: translateY(-1px);
+  background: rgba(255, 255, 255, 0.92);
+  box-shadow: var(--mqn-shadow-sm);
+}
+
+.format-notification {
+  margin: 10px 12px 0;
+  border-radius: var(--mqn-radius-sm);
+  background: linear-gradient(135deg, #34d399, #10b981);
+  box-shadow: var(--mqn-shadow-sm);
+  font-size: 12px;
+}
+
+.editor-container {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  padding: 14px;
+  min-height: 0;
+  background: linear-gradient(180deg, #edf2f7 0%, #e8eef5 100%);
+}
+
+.upload-preview {
+  border: 1px solid var(--mqn-border);
+  border-radius: var(--mqn-radius-md);
+  background: var(--mqn-surface);
+  backdrop-filter: blur(8px);
+  box-shadow: var(--mqn-shadow-sm);
+  padding: 10px;
+}
+
+.editor-wrapper {
+  border: 1px solid rgba(203, 213, 225, 0.95);
+  border-radius: 18px;
+  background: linear-gradient(180deg, #ffffff 0%, #fdfefe 100%);
+  box-shadow: 0 20px 42px rgba(148, 163, 184, 0.18), 0 1px 0 rgba(255, 255, 255, 0.9) inset;
+  padding: 16px;
+  position: relative;
+}
+
+.content-editor {
+  border: 1px solid rgba(226, 232, 240, 0.95);
+  border-radius: 14px;
+  background: linear-gradient(180deg, #ffffff 0%, #fbfdff 100%);
+  color: var(--mqn-text);
+  line-height: 1.6;
+  padding: 14px;
+  min-height: 190px;
+  box-shadow: inset 0 1px 2px rgba(148, 163, 184, 0.08);
+}
+
+.content-editor:focus {
+  outline: none;
+  border-color: rgba(20, 184, 166, 0.55);
+  box-shadow: inset 0 0 0 1px rgba(45, 212, 191, 0.3), 0 0 0 4px rgba(20, 184, 166, 0.12);
+}
+
+.content-editor::placeholder {
+  color: #94a3b8;
+}
+
+.stats-panel {
+  margin-top: 12px;
+  padding: 10px 2px 0;
+  border-top: 1px dashed rgba(148, 163, 184, 0.55);
+  font-size: 12px;
+  color: #64748b;
+  display: flex;
+  flex-wrap: wrap;
+  gap: 2px 10px;
+}
+
+.toolbar {
+  border: 1px solid rgba(203, 213, 225, 0.82);
+  border-radius: 18px;
+  background: linear-gradient(180deg, rgba(249, 251, 253, 0.96), rgba(241, 245, 249, 0.96));
+  box-shadow: 0 10px 24px rgba(148, 163, 184, 0.14);
+  padding: 12px;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.markdown-tools {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.markdown-tools button,
+.upload-btn {
+  width: 32px;
+  height: 32px;
+  border: 1px solid rgba(203, 213, 225, 0.9);
+  border-radius: var(--mqn-radius-sm);
+  background: rgba(255, 255, 255, 0.92);
+  color: var(--mqn-text);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+  transition: background 0.2s ease, border-color 0.2s ease;
+}
+
+.markdown-tools button:hover,
+.upload-btn:hover {
+  background: #ffffff;
+  border-color: rgba(20, 184, 166, 0.48);
+}
+
+.divider {
+  width: 1px;
+  height: 22px;
+  margin: 5px 3px;
+  background: rgba(148, 163, 184, 0.45);
+}
+
+.action-tools {
+  display: flex;
+  justify-content: space-between;
+  align-items: stretch;
+  flex-wrap: nowrap;
+  gap: 12px;
+  padding-top: 2px;
+}
+
+.left-tools,
+.right-tools {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.left-tools {
+  flex: 0 0 auto;
+}
+
+.right-tools {
+  flex: 1 1 auto;
+  min-width: 0;
+  flex-wrap: nowrap;
+  justify-content: flex-end;
+}
+
+.right-tools > .tag-selector {
+  flex: 1 1 auto;
+  min-width: 0;
+}
+
+.right-tools > .custom-select {
+  flex: 0 0 132px;
+  min-width: 132px;
+}
+
+.right-tools > .submit-btn {
+  flex: 0 0 auto;
+}
+
+.submit-btn {
+  border: none;
+  border-radius: var(--mqn-radius-sm);
+  background: linear-gradient(90deg, #0f766e, #14b8a6);
+  color: #fff;
+  min-height: 38px;
+  padding: 0 16px;
+  font-weight: 600;
+  box-shadow: 0 16px 30px rgba(15, 118, 110, 0.28);
+  transition: transform 0.2s ease, box-shadow 0.2s ease;
+}
+
+.submit-btn:hover {
+  transform: translateY(-1px);
+  box-shadow: 0 18px 34px rgba(20, 184, 166, 0.3);
+}
+
+.upload-progress {
+  margin-top: 2px;
+  border: 1px solid var(--mqn-border);
+  border-radius: var(--mqn-radius-sm);
+  background: var(--mqn-surface);
+}
+
+.progress-bar {
+  border-radius: var(--mqn-radius-sm);
+  background: linear-gradient(90deg, #34d399, #10b981);
+}
+
+.progress-text {
+  color: var(--mqn-text-soft);
+}
+
+.list-view {
+  padding: 0 0 12px;
+}
+
+.lock-modal-mask {
+  background: rgba(15, 23, 42, 0.38);
+  backdrop-filter: blur(2px);
+}
+
+.lock-modal,
+.lock-screen-card {
+  border: 1px solid var(--mqn-border);
+  border-radius: var(--mqn-radius-lg);
+  background: rgba(255, 255, 255, 0.92);
+  backdrop-filter: blur(12px);
+  box-shadow: var(--mqn-shadow-lg);
+  padding: 18px;
+}
+
+.lock-modal h3,
+.lock-screen-card h3 {
+  color: var(--mqn-text-strong);
+  font-size: 16px;
+  font-weight: 600;
+}
+
+.lock-screen-overlay {
+  background: linear-gradient(160deg, rgba(236, 253, 245, 0.95), rgba(245, 243, 255, 0.95));
+}
+
+.lock-shortcut-hint {
+  color: var(--mqn-text-soft);
+}
+
+.memos-extension.dark {
+  background: linear-gradient(180deg, #0f172a 0%, #111827 100%);
+}
+
+.memos-extension.dark header {
+  background: rgba(15, 23, 42, 0.88);
+  border-color: rgba(71, 85, 105, 0.45);
+}
+
+.memos-extension.dark .editor-container {
+  background: linear-gradient(180deg, #111827 0%, #0f172a 100%);
+}
+
+.memos-extension.dark .editor-wrapper {
+  background: linear-gradient(180deg, rgba(17, 24, 39, 0.96), rgba(15, 23, 42, 0.96));
+  border-color: rgba(71, 85, 105, 0.72);
+  box-shadow: 0 18px 36px rgba(2, 6, 23, 0.42);
+}
+
+.memos-extension.dark .toolbar,
+.memos-extension.dark .upload-preview {
+  background: linear-gradient(180deg, rgba(30, 41, 59, 0.9), rgba(15, 23, 42, 0.9));
+  border-color: rgba(71, 85, 105, 0.6);
+}
+
+.memos-extension.dark header h1,
+.memos-extension.dark .content-editor,
+.memos-extension.dark .stats-panel {
+  color: #e5e7eb;
+}
+
+.memos-extension.dark .content-editor::placeholder {
+  color: #9ca3af;
+}
+
+.memos-extension.dark .content-editor {
+  background: linear-gradient(180deg, rgba(15, 23, 42, 0.92), rgba(17, 24, 39, 0.94));
+  border-color: rgba(71, 85, 105, 0.68);
+  box-shadow: inset 0 1px 2px rgba(2, 6, 23, 0.35);
+}
+
+.memos-extension.dark .view-switch-btn,
+.memos-extension.dark .lock-toggle-btn,
+.memos-extension.dark .settings-icon,
+.memos-extension.dark .markdown-tools button,
+.memos-extension.dark .upload-btn {
+  background: rgba(31, 41, 55, 0.88);
+  border-color: rgba(75, 85, 99, 0.8);
+  color: #d1d5db;
+}
+
+:deep(.custom-select .select-input),
+:deep(.tag-selector .tag-input-container) {
+  min-height: 38px;
+}
+
+:deep(.custom-select .select-input),
+:deep(.tag-selector .tag-input-container),
+:deep(.tag-selector .tag-input) {
+  border-color: rgba(203, 213, 225, 0.92);
+  background: rgba(255, 255, 255, 0.86);
+  box-shadow: inset 0 1px 2px rgba(148, 163, 184, 0.06);
+}
+
+.memos-extension.dark :deep(.custom-select .select-input),
+.memos-extension.dark :deep(.tag-selector .tag-input-container),
+.memos-extension.dark :deep(.tag-selector .tag-input) {
+  border-color: rgba(71, 85, 105, 0.78);
+  background: rgba(15, 23, 42, 0.74);
+  color: #e5e7eb;
+}
+</style>

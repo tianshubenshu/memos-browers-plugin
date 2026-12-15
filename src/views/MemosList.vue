@@ -111,7 +111,7 @@
             </div>
             
             <!-- 资源列表展示 -->
-            <div v-if="(settings.apiVersion === 'v24' || settings.apiVersion === 'v25') && memo.resources && memo.resources.length > 0" class="resources-container">
+            <div v-if="(usesMemosEnvelope(settings.apiVersion)) && memo.resources && memo.resources.length > 0" class="resources-container">
               <div class="resources-list">
                 <!-- 图片资源 -->
                 <div v-for="resource in memo.resources.filter(r => r.type.startsWith('image/'))" 
@@ -149,12 +149,13 @@
 
 <script setup lang="ts">
 import { ref, computed, onMounted, watch, nextTick } from 'vue'
-import { createApiService } from '../api'
+import { createApiService, usesMemosEnvelope, isModernListApi } from '../api'
 import CustomSelect from '../components/CustomSelect.vue'
 import TagSelector from '../components/TagSelector.vue'
 import { showToast } from '../utils/toast'
 import { formatTime } from '../utils/index'
 import { marked } from 'marked'
+import DOMPurify from 'dompurify'
 import { t } from '../i18n'
 
 const props = defineProps({
@@ -208,8 +209,8 @@ const getVisibilityIcon = (visibility) => {
 
 // 格式化内容
 const formatContent = (content) => {
-  // 处理 Markdown 格式，代码块用自定义 renderer
-  return marked(content)
+  // 处理 Markdown 格式并进行 HTML 消毒，避免 XSS
+  return DOMPurify.sanitize(marked(content))
 }
 
 // 获取标签列表
@@ -290,47 +291,53 @@ const fetchMemos = async () => {
     if (props.settings.apiVersion === 'v24') {
       nextPageToken.value = data.nextPageToken;
       data = data.memos;
-      for (const memo of data) {
-        const resources = await api.listResources(props.settings.host, props.settings.token, memo.name);
-        console.log(resources, 'resources');
-        if (resources && resources.resources.length > 0) {
-          memo.resources = resources.resources;
+      await Promise.all(data.map(async (memo) => {
+        try {
+          const resources = await api.listResources(props.settings.host, props.settings.token, memo.name)
+          if (resources && resources.resources && resources.resources.length > 0) {
+            memo.resources = resources.resources
+          }
+        } catch (error) {
+          console.warn('获取资源失败:', memo.name, error)
         }
-      }
-    } else if (props.settings.apiVersion === 'v25') {
-      // v25版本数据处理
-      nextPageToken.value = data.nextPageToken;
-      data = data.memos;
+      }))
+    } else if (isModernListApi(props.settings.apiVersion)) {
+      // v25/v26/v30 版本数据处理
+      nextPageToken.value = data.nextPageToken || data.next_page_token || ''
+      data = data.memos || []
       
-      // v25版本字段映射和处理
+      // v25/v26/v30 字段映射和处理
       for (const memo of data) {
         // 确保时间字段兼容性
         if (memo.createTime && !memo.createdTs) {
-          memo.createdTs = new Date(memo.createTime).getTime();
+          memo.createdTs = new Date(memo.createTime).getTime()
         }
         if (memo.displayTime && !memo.displayTs) {
-          memo.displayTs = new Date(memo.displayTime).getTime();
+          memo.displayTs = new Date(memo.displayTime).getTime()
         }
         if (memo.updateTime && !memo.updatedTs) {
-          memo.updatedTs = new Date(memo.updateTime).getTime();
+          memo.updatedTs = new Date(memo.updateTime).getTime()
         }
         
         // 处理附件
         if (memo.attachments && memo.attachments.length > 0) {
           try {
-            const attachments = await api.listMemoAttachments(props.settings.host, props.settings.token, memo.name);
+            const attachments = await api.listMemoAttachments(props.settings.host, props.settings.token, memo.name)
             if (attachments && attachments.attachments) {
-              memo.resources = attachments.attachments;
+              memo.resources = attachments.attachments
+            } else {
+              memo.resources = memo.attachments
             }
           } catch (error) {
-            console.warn('获取附件失败:', error);
+            console.warn('获取附件失败:', error)
+            memo.resources = memo.attachments
           }
         }
       }
     }
     
-    // 客户端标签过滤（v25版本的临时解决方案）
-    if (props.settings.apiVersion === 'v25' && selectedTag.value) {
+    // 客户端标签过滤（v25/v26/v30）
+    if ((isModernListApi(props.settings.apiVersion)) && selectedTag.value) {
       data = data.filter(memo => {
         return memo.tags && memo.tags.includes(selectedTag.value)
       })
@@ -338,18 +345,18 @@ const fetchMemos = async () => {
     }
     
     // 检查是否还有更多数据
-    if (props.settings.apiVersion === 'v25') {
-      // v25版本：如果返回的数据量等于limit，假设还有更多数据
+    if (isModernListApi(props.settings.apiVersion)) {
+      // v25/v26：如果返回的数据量等于 limit，假设还有更多数据
       if (data.length >= limit) {
         hasMore.value = true
-        console.log('fetchMemos保持hasMore为true (v25版本，数据量达到limit):', {
+        console.log('fetchMemos保持hasMore为true (v25/v26，数据量达到limit):', {
           dataLength: data.length,
           limit,
           nextPageToken: nextPageToken.value
         })
       } else {
         hasMore.value = false
-        console.log('fetchMemos设置hasMore为false (v25版本，数据量不足):', {
+        console.log('fetchMemos设置hasMore为false (v25/v26，数据量不足):', {
           dataLength: data.length,
           limit,
           nextPageToken: nextPageToken.value
@@ -403,25 +410,10 @@ const refreshMemos = () => {
 
 // 获取便签标识符（根据API版本）
 const getMemoIdentifier = (memo) => {
-  let identifier
   if (props.settings.apiVersion === 'v18') {
-    identifier = memo.id
-  } else if (props.settings.apiVersion === 'v24') {
-    identifier = memo.name
-  } else if (props.settings.apiVersion === 'v25') {
-    identifier = memo.name
-  } else {
-    // 默认尝试使用name，如果没有则使用id
-    identifier = memo.name || memo.id
+    return memo.id
   }
-  
-  console.log('getMemoIdentifier:', {
-    apiVersion: props.settings.apiVersion,
-    memo: { id: memo.id, name: memo.name },
-    identifier
-  })
-  
-  return identifier
+  return memo.name || memo.id
 }
 
 // 删除备忘录
@@ -449,14 +441,13 @@ const switchToEditor = () => {
   emits('switchToEditor')
 }
 
-// 监听搜索查询变化
+// 监听搜索查询变化（400ms防抖）
+let searchTimer = null
 watch(searchQuery, () => {
-  fetchMemos()
-})
-
-// 监听标签选择变化
-watch(selectedTag, () => {
-  fetchMemos()
+  if (searchTimer) clearTimeout(searchTimer)
+  searchTimer = setTimeout(() => {
+    fetchMemos()
+  }, 400)
 })
 
 // 监听设置变化
@@ -535,47 +526,53 @@ const loadMore = async () => {
     if (props.settings.apiVersion === 'v24') {
       nextPageToken.value = data.nextPageToken;
       data = data.memos;
-      for (const memo of data) {
-        const resources = await api.listResources(props.settings.host, props.settings.token, memo.name);
-        console.log(resources, 'resources');
-        if (resources && resources.resources.length > 0) {
-          memo.resources = resources.resources;
+      await Promise.all(data.map(async (memo) => {
+        try {
+          const resources = await api.listResources(props.settings.host, props.settings.token, memo.name)
+          if (resources && resources.resources && resources.resources.length > 0) {
+            memo.resources = resources.resources
+          }
+        } catch (error) {
+          console.warn('获取资源失败:', memo.name, error)
         }
-      }
-    } else if (props.settings.apiVersion === 'v25') {
-      // v25版本数据处理
-      nextPageToken.value = data.nextPageToken;
-      data = data.memos;
+      }))
+    } else if (isModernListApi(props.settings.apiVersion)) {
+      // v25/v26/v30 版本数据处理
+      nextPageToken.value = data.nextPageToken || data.next_page_token || ''
+      data = data.memos || []
       
-      // v25版本字段映射和处理
+      // v25/v26/v30 字段映射和处理
       for (const memo of data) {
         // 确保时间字段兼容性
         if (memo.createTime && !memo.createdTs) {
-          memo.createdTs = new Date(memo.createTime).getTime();
+          memo.createdTs = new Date(memo.createTime).getTime()
         }
         if (memo.displayTime && !memo.displayTs) {
-          memo.displayTs = new Date(memo.displayTime).getTime();
+          memo.displayTs = new Date(memo.displayTime).getTime()
         }
         if (memo.updateTime && !memo.updatedTs) {
-          memo.updatedTs = new Date(memo.updateTime).getTime();
+          memo.updatedTs = new Date(memo.updateTime).getTime()
         }
         
         // 处理附件
         if (memo.attachments && memo.attachments.length > 0) {
           try {
-            const attachments = await api.listMemoAttachments(props.settings.host, props.settings.token, memo.name);
+            const attachments = await api.listMemoAttachments(props.settings.host, props.settings.token, memo.name)
             if (attachments && attachments.attachments) {
-              memo.resources = attachments.attachments;
+              memo.resources = attachments.attachments
+            } else {
+              memo.resources = memo.attachments
             }
           } catch (error) {
-            console.warn('获取附件失败:', error);
+            console.warn('获取附件失败:', error)
+            memo.resources = memo.attachments
           }
         }
       }
     }
 
-    // 客户端标签过滤（v25版本的临时解决方案）
-    if (props.settings.apiVersion === 'v25' && selectedTag.value) {
+    // 客户端标签过滤（v25/v26/v30）
+    if ((isModernListApi(props.settings.apiVersion)) && selectedTag.value) {
       data = data.filter(memo => {
         return memo.tags && memo.tags.includes(selectedTag.value)
       })
@@ -583,18 +580,18 @@ const loadMore = async () => {
     }
 
     // 根据版本和数据量判断是否还有更多数据
-    if (props.settings.apiVersion === 'v25') {
-      // v25版本：如果返回的数据量等于limit，假设还有更多数据
+    if (isModernListApi(props.settings.apiVersion)) {
+      // v25/v26：如果返回的数据量等于limit，假设还有更多数据
       if (data.length >= limit) {
         hasMore.value = true
-        console.log('loadMore保持hasMore为true (v25版本，数据量达到limit):', {
+        console.log('loadMore保持hasMore为true (v25/v26，数据量达到limit):', {
           dataLength: data.length,
           limit,
           nextPageToken: nextPageToken.value
         })
       } else {
         hasMore.value = false
-        console.log('loadMore设置hasMore为false (v25版本，数据量不足):', {
+        console.log('loadMore设置hasMore为false (v25/v26，数据量不足):', {
           dataLength: data.length,
           limit,
           nextPageToken: nextPageToken.value
@@ -1483,5 +1480,239 @@ const toggleExpand = (memoId) => {
   font-size: 13px;
   overflow-x: auto;
   margin: 8px 0;
+}
+
+/* Figma redesign overrides */
+.memos-list-wrapper {
+  padding: 12px;
+  background: transparent;
+}
+
+.memos-list {
+  gap: 12px;
+}
+
+.tag-list-container {
+  margin-right: 0;
+  border: 1px solid var(--mqn-border);
+  border-radius: 0;
+  background: var(--mqn-surface);
+  backdrop-filter: blur(12px);
+  box-shadow: var(--mqn-shadow-sm);
+  padding: 10px 12px;
+}
+
+.tag-list {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.memos-list-wrapper .tag-item {
+  border: 1px solid var(--mqn-border-soft);
+  border-radius: 999px;
+  background: rgba(255, 255, 255, 0.8);
+  color: var(--mqn-text);
+  font-size: 12px;
+  padding: 4px 10px;
+  transition: all 0.2s ease;
+}
+
+.memos-list-wrapper .tag-item:hover {
+  background: rgba(16, 185, 129, 0.1);
+  border-color: rgba(52, 211, 153, 0.55);
+}
+
+.memos-list-wrapper .tag-item.active,
+.memos-list-wrapper .tag-item.preferred {
+  background: rgba(16, 185, 129, 0.2);
+  border-color: rgba(5, 150, 105, 0.52);
+  color: #047857;
+}
+
+.expand-tags {
+  margin-top: 8px;
+  border: none;
+  background: transparent;
+  color: var(--mqn-text-soft);
+  font-size: 12px;
+}
+
+.list-header {
+  margin: 0;
+  padding: 0;
+}
+
+.filters {
+  margin-top: 0;
+  gap: 10px;
+}
+
+.filters-row {
+  gap: 10px;
+}
+
+.search-input {
+  border: 1px solid var(--mqn-border-soft);
+  border-radius: var(--mqn-radius-sm);
+  background: var(--mqn-surface-strong);
+  backdrop-filter: blur(8px);
+  color: var(--mqn-text);
+  min-height: 38px;
+  padding: 8px 34px 8px 12px;
+}
+
+.search-input::placeholder {
+  color: var(--mqn-text-soft);
+}
+
+.search-input:focus {
+  border-color: #34d399;
+  box-shadow: 0 0 0 3px rgba(16, 185, 129, 0.15);
+}
+
+.search-icon {
+  color: #94a3b8;
+}
+
+.actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.refresh-btn,
+.create-btn {
+  width: 38px;
+  height: 38px;
+  border: 1px solid var(--mqn-border-soft);
+  border-radius: var(--mqn-radius-sm);
+  background: rgba(255, 255, 255, 0.84);
+  color: var(--mqn-text);
+  box-shadow: 0 5px 12px rgba(15, 23, 42, 0.08);
+}
+
+.create-btn {
+  background: linear-gradient(90deg, #10b981, #059669);
+  border: none;
+  color: #fff;
+  box-shadow: var(--mqn-shadow-emerald);
+}
+
+.memos-container {
+  border: 1px solid var(--mqn-border);
+  border-radius: 0;
+  background: var(--mqn-surface);
+  backdrop-filter: blur(14px);
+  box-shadow: var(--mqn-shadow-md);
+}
+
+.memo-list {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.memo-item {
+  border: 1px solid rgba(148, 163, 184, 0.22);
+  border-radius: var(--mqn-radius-md);
+  background: rgba(255, 255, 255, 0.86);
+  box-shadow: 0 8px 16px rgba(15, 23, 42, 0.06);
+  padding: 12px;
+}
+
+.memo-content {
+  color: var(--mqn-text);
+  line-height: 1.65;
+}
+
+.memo-text {
+  color: var(--mqn-text);
+}
+
+.expand-button {
+  margin-top: 8px;
+}
+
+.expand-button-content {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  color: #059669;
+  font-size: 12px;
+}
+
+.memo-meta {
+  margin-top: 10px;
+  padding-top: 10px;
+  border-top: 1px dashed rgba(148, 163, 184, 0.45);
+  align-items: center;
+}
+
+.memo-time,
+.memo-visibility {
+  color: var(--mqn-text-soft);
+  font-size: 12px;
+}
+
+.memo-tags .tag {
+  border: 1px solid rgba(52, 211, 153, 0.4);
+  border-radius: 999px;
+  background: rgba(16, 185, 129, 0.12);
+  color: #047857;
+  font-size: 11px;
+  padding: 3px 8px;
+}
+
+.memo-actions button {
+  width: 28px;
+  height: 28px;
+  border: 1px solid var(--mqn-border-soft);
+  border-radius: 50%;
+  background: rgba(255, 255, 255, 0.82);
+}
+
+.loading,
+.empty-state,
+.loading-more {
+  color: var(--mqn-text-soft);
+}
+
+.resources-container {
+  border: 1px solid rgba(148, 163, 184, 0.26);
+  border-radius: var(--mqn-radius-sm);
+  background: rgba(255, 255, 255, 0.62);
+  margin-top: 10px;
+}
+
+.file-resource {
+  border-radius: var(--mqn-radius-xs);
+}
+
+.plain-code {
+  border: 1px solid rgba(148, 163, 184, 0.35);
+  border-radius: var(--mqn-radius-xs);
+}
+
+.memos-extension.dark .tag-list-container,
+.memos-extension.dark .memos-container,
+.memos-extension.dark .memo-item {
+  background: rgba(31, 41, 55, 0.78);
+  border-color: rgba(75, 85, 99, 0.7);
+}
+
+.memos-extension.dark .search-input,
+.memos-extension.dark .refresh-btn {
+  background: rgba(31, 41, 55, 0.88);
+  border-color: rgba(75, 85, 99, 0.8);
+  color: #e5e7eb;
+}
+
+.memos-extension.dark .memo-time,
+.memos-extension.dark .memo-visibility,
+.memos-extension.dark .loading,
+.memos-extension.dark .empty-state,
+.memos-extension.dark .loading-more {
+  color: #9ca3af;
 }
 </style> 

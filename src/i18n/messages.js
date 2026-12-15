@@ -34,6 +34,30 @@ export const messages = {
       editMemo: '编辑备忘录',
       saveMemo: '保存备忘录'
     },
+
+    // 锁屏
+    lock: {
+      settingTitle: '锁屏设置',
+      enable: '启用锁屏',
+      password: '锁屏密码',
+      confirmPassword: '确认密码',
+      passwordPlaceholder: '请输入锁屏密码',
+      confirmPasswordPlaceholder: '请再次输入锁屏密码',
+      lockAction: '锁定',
+      unlockAction: '解锁',
+      lockConfirmTitle: '锁定前验证',
+      unlockTitle: '输入密码解锁',
+      pageLocked: '页面已锁定',
+      lockSuccess: '锁定成功',
+      unlockSuccess: '解锁成功',
+      passwordRequired: '请输入密码和确认密码',
+      passwordRequiredSingle: '请输入密码',
+      passwordMismatch: '两次输入的密码不一致',
+      passwordWrong: '密码错误',
+      needSetPassword: '请先在设置中保存锁屏密码',
+      unlockFirst: '请先解锁后再操作',
+      shortcutHint: '快捷键：Ctrl/Cmd + L'
+    },
     
     // 设置页面
     settings: {
@@ -56,6 +80,9 @@ export const messages = {
       tokenOpenAPI: 'Access Token / OpenAPI',
       tokenPlaceholder: '请输入 Memos Access Tokens',
       tokenOpenAPIPlaceholder: '请输入 Access Token 或 OpenAPI',
+      validationRequired: '请填写必要的设置项',
+      hostRequired: '主页网址不能为空',
+      tokenRequired: 'Access Token 不能为空',
       
       // 内容设置
       addSource: '自动添加来源信息',
@@ -74,7 +101,8 @@ export const messages = {
       enableShortcuts: '启用快捷键',
       shortcuts: {
         save: '快速保存',
-        visibility: '切换可见性'
+        visibility: '切换可见性',
+        lock: '锁定/解锁'
       },
       
       // 标签设置
@@ -98,6 +126,7 @@ export const messages = {
       // 页面设置
       defaultView: '默认视图',
       defaultViewOptions: {
+        rememberLast: '记住上次页面',
         editor: '编辑器',
         list: '列表'
       },
@@ -110,6 +139,7 @@ export const messages = {
       showWordCount: '显示字数统计',
       theme: '主题',
       themeOptions: {
+        system: '跟随系统',
         light: '浅色',
         dark: '深色'
       },
@@ -124,7 +154,7 @@ export const messages = {
       // 关于
       about: {
         title: 'Memos Quick Note - 您的智能笔记助手',
-        description: '快速捕捉灵感，轻松管理知识。支持 Memos v0.18/v0.24 双版本，一键保存网页内容，智能标签补全，文件图片上传，自定义快捷键，个性化设置，让您的笔记体验更高效、更智能。',
+        description: '快速捕捉灵感，轻松管理知识。现已新增锁定功能，并支持 Memos v0.18/v0.24/v0.26 API，一键保存网页内容，智能标签补全，文件图片上传，自定义快捷键与个性化设置，让笔记体验更高效。',
         contact: '联系方式',
         email: '邮箱',
         qq: 'QQ',
@@ -238,6 +268,30 @@ export const messages = {
       editMemo: 'Edit memo',
       saveMemo: 'Save memo'
     },
+
+    // Lock screen
+    lock: {
+      settingTitle: 'Lock Screen',
+      enable: 'Enable lock screen',
+      password: 'Lock password',
+      confirmPassword: 'Confirm password',
+      passwordPlaceholder: 'Enter lock password',
+      confirmPasswordPlaceholder: 'Re-enter lock password',
+      lockAction: 'Lock',
+      unlockAction: 'Unlock',
+      lockConfirmTitle: 'Verify before locking',
+      unlockTitle: 'Enter password to unlock',
+      pageLocked: 'Page is locked',
+      lockSuccess: 'Locked successfully',
+      unlockSuccess: 'Unlocked successfully',
+      passwordRequired: 'Please enter password and confirmation',
+      passwordRequiredSingle: 'Please enter password',
+      passwordMismatch: 'Passwords do not match',
+      passwordWrong: 'Incorrect password',
+      needSetPassword: 'Please set and save a lock password first',
+      unlockFirst: 'Please unlock first',
+      shortcutHint: 'Shortcut: Ctrl/Cmd + L'
+    },
     
     // Settings page
     settings: {
@@ -260,6 +314,9 @@ export const messages = {
       tokenOpenAPI: 'Access Token / OpenAPI',
       tokenPlaceholder: 'Enter Memos Access Tokens',
       tokenOpenAPIPlaceholder: 'Enter Access Token or OpenAPI',
+      validationRequired: 'Please fill in required settings',
+      hostRequired: 'Host URL is required',
+      tokenRequired: 'Access Token is required',
       
       // Content settings
       addSource: 'Automatically add source information',
@@ -278,7 +335,8 @@ export const messages = {
       enableShortcuts: 'Enable Shortcuts',
       shortcuts: {
         save: 'Quick Save',
-        visibility: 'Toggle Visibility'
+        visibility: 'Toggle Visibility',
+        lock: 'Lock/Unlock'
       },
       
       // Tag settings
@@ -302,6 +360,7 @@ export const messages = {
       // Page settings
       defaultView: 'Default View',
       defaultViewOptions: {
+        rememberLast: 'Remember Last Page',
         editor: 'Editor',
         list: 'List'
       },
@@ -314,6 +373,7 @@ export const messages = {
       showWordCount: 'Show Word Count',
       theme: 'Theme',
       themeOptions: {
+        system: 'Follow System',
         light: 'Light',
         dark: 'Dark'
       },
@@ -328,7 +388,7 @@ export const messages = {
       // About
       about: {
         title: 'Memos Quick Note - Your Smart Note Assistant',
-        description: 'Quickly capture ideas and manage knowledge. Supports Memos v0.18/v0.24, one-click save webpage content, smart tag completion, file and image upload, custom shortcuts, personalized settings, making your note-taking experience more efficient and intelligent.',
+        description: 'Quickly capture ideas and manage knowledge. Now includes a lock feature and supports Memos v0.18/v0.24/v0.26 APIs, with one-click web clipping, smart tag completion, file and image upload, custom shortcuts, and personalized settings.',
         contact: 'Contact',
         email: 'Email',
         qq: 'QQ',
